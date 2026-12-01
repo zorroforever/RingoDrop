@@ -1,6 +1,6 @@
 //
 //  RingoDropApp.swift
-//  RingoDrop (りんご雫) v1.0.4 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
+//  RingoDrop (りんご雫) v1.0.5 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
 //
 //  https://github.com/zorroforever/RingoDrop
 //  License: MIT
@@ -12,7 +12,7 @@ import Foundation
 import Security
 import SwiftUI
 
-let kRingoDropVersion = "v1.0.4"
+let kRingoDropVersion = "v1.0.5"
 
 // MARK: - Multi-Language Support (System Default + Manual Switch: 中文 / 日本語 / English)
 
@@ -1368,13 +1368,14 @@ final class RingoDropViewModel: ObservableObject {
     ) async {
         let tid = app.trackId
         let strategy = strategyOverride ?? downloadStrategy
-        try? FileManager.default.createDirectory(atPath: downloadDirectory, withIntermediateDirectories: true)
+        let saveDir = resolvedDownloadDirectory
+        try? FileManager.default.createDirectory(atPath: saveDir, withIntermediateDirectories: true)
 
         let sanitizedName = app.trackName
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
         let versionSuffix = explicitVersionID.map { "_v\($0)" } ?? "_\(app.displayVersion)"
-        let targetFile = (downloadDirectory as NSString).appendingPathComponent("\(sanitizedName)_\(tid)\(versionSuffix).ipa")
+        let targetFile = (saveDir as NSString).appendingPathComponent("\(sanitizedName)_\(tid)\(versionSuffix).ipa")
 
         downloadStates[tid] = DownloadTaskState(
             isRunning: true,
@@ -1647,6 +1648,36 @@ final class RingoDropViewModel: ObservableObject {
     func revealInFinder(path: String) {
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    var resolvedDownloadDirectory: String {
+        let trimmed = downloadDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+        let raw = trimmed.isEmpty ? fallback : trimmed
+        return (raw as NSString).expandingTildeInPath
+    }
+
+    func chooseDownloadDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: resolvedDownloadDirectory)
+        panel.prompt = lang.t("设为默认下载目录", "保存先に設定", "Select Folder")
+        panel.message = lang.t(
+            "请选择 IPA 文件的默认保存目录（支持新建文件夹或选择外置硬盘/NAS 路径）",
+            "IPA ファイルのデフォルト保存先フォルダを選択してください",
+            "Choose default download folder for .ipa files"
+        )
+        if panel.runModal() == .OK, let url = panel.url {
+            downloadDirectory = url.path
+            appendLog("📁 " + lang.t(
+                "已修改默认 IPA 下载目录: \(url.path)",
+                "デフォルト IPA 保存先を変更しました: \(url.path)",
+                "Updated default IPA download folder: \(url.path)"
+            ))
+        }
     }
 
     static func extractErrorMessage(
@@ -2517,15 +2548,33 @@ struct ContentView: View {
                 Spacer()
 
                 HStack(spacing: 6) {
-                    Image(systemName: "folder.fill")
-                        .foregroundColor(sakuraPink)
-                        .font(.system(size: 12))
-                    Text("\(lang.t("保存至:", "保存先:", "Save to:")) \(vm.downloadDirectory)")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.75))
-                        .lineLimit(1)
+                    Button {
+                        vm.chooseDownloadDirectory()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder.fill")
+                                .foregroundColor(sakuraPink)
+                                .font(.system(size: 12))
+                            Text("\(lang.t("保存至:", "保存先:", "Save to:")) \(vm.resolvedDownloadDirectory)")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.white.opacity(0.80))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help(lang.t("点击修改默认 IPA 保存目录", "クリックして保存先を変更", "Click to change default IPA folder"))
+
+                    Button(lang.t("修改路径", "変更", "Change")) {
+                        vm.chooseDownloadDirectory()
+                    }
+                    .buttonStyle(LiquidGlassButtonStyle(prominent: false))
+                    .font(.system(size: 11.5))
+
                     Button(lang.t("打开目录", "開く", "Open")) {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: vm.downloadDirectory))
+                        let dir = vm.resolvedDownloadDirectory
+                        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
                     }
                     .buttonStyle(LiquidGlassButtonStyle(prominent: false))
                     .font(.system(size: 11.5))
@@ -3473,20 +3522,34 @@ struct ProxyAndSettingsSheet: View {
                         .font(.system(size: 13, design: .monospaced))
                 }
 
-                HStack {
-                    Text(lang.t("IPA 保存目录:", "IPA 保存先:", "Save Folder:"))
-                        .frame(width: 95, alignment: .leading)
-                    TextField("~/Desktop", text: $vm.downloadDirectory)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 13, design: .monospaced))
-                    Button(lang.t("选择...", "選択...", "Browse...")) {
-                        let panel = NSOpenPanel()
-                        panel.canChooseFiles = false
-                        panel.canChooseDirectories = true
-                        panel.allowsMultipleSelection = false
-                        if panel.runModal() == .OK, let url = panel.url {
-                            vm.downloadDirectory = url.path
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(lang.t("IPA 保存目录:", "IPA 保存先:", "Save Folder:"))
+                            .frame(width: 95, alignment: .leading)
+                        TextField("~/Desktop", text: $vm.downloadDirectory)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 13, design: .monospaced))
+                        Button(lang.t("选择...", "選択...", "Browse...")) {
+                            vm.chooseDownloadDirectory()
                         }
+                    }
+
+                    HStack(spacing: 8) {
+                        Spacer().frame(width: 95)
+                        Button(lang.t("桌面 (Desktop)", "デスクトップ", "Desktop")) {
+                            vm.downloadDirectory = (NSHomeDirectory() as NSString).appendingPathComponent("Desktop")
+                        }
+                        .font(.system(size: 11))
+                        Button(lang.t("下载 (Downloads)", "ダウンロード", "Downloads")) {
+                            vm.downloadDirectory = (NSHomeDirectory() as NSString).appendingPathComponent("Downloads")
+                        }
+                        .font(.system(size: 11))
+                        Button("Downloads/IPA") {
+                            let path = (NSHomeDirectory() as NSString).appendingPathComponent("Downloads/IPA")
+                            try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+                            vm.downloadDirectory = path
+                        }
+                        .font(.system(size: 11))
                     }
                 }
             }
