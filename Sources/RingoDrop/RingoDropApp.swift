@@ -1,6 +1,6 @@
 //
 //  RingoDropApp.swift
-//  RingoDrop (りんご雫) v1.0.3 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
+//  RingoDrop (りんご雫) v1.0.4 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
 //
 //  https://github.com/zorroforever/RingoDrop
 //  License: MIT
@@ -12,7 +12,7 @@ import Foundation
 import Security
 import SwiftUI
 
-let kRingoDropVersion = "v1.0.3"
+let kRingoDropVersion = "v1.0.4"
 
 // MARK: - Multi-Language Support (System Default + Manual Switch: 中文 / 日本語 / English)
 
@@ -1136,7 +1136,7 @@ final class RingoDropViewModel: ObservableObject {
         return collected
     }
 
-    // MARK: - ipatool Subprocess Runner (with Proxy Injection)
+    // MARK: - ipatool Subprocess Runner (with Smart Proxy Injection & Direct Fallback)
 
     func runIpatool(args: [String]) async -> (exitCode: Int32, stdout: String, stderr: String) {
         let binary = ipatoolPath
@@ -1150,13 +1150,36 @@ final class RingoDropViewModel: ObservableObject {
         let cmdSummary = ([binary] + displayArgs).joined(separator: " ")
         appendLog("▶ \(cmdSummary)" + (useProxy && !proxy.isEmpty ? " [Proxy: \(proxy)]" : " [Direct]"))
 
-        return await Task.detached(priority: .userInitiated) {
+        let firstResult = await Self.executeIpatoolProcess(
+            binary: binary,
+            args: args,
+            proxy: (useProxy && !proxy.isEmpty) ? proxy : nil
+        )
+
+        // If configured local proxy refused connection (e.g. Clash/Surge is not running), auto-fallback to Direct!
+        let combinedFirst = (firstResult.stdout + "\n" + firstResult.stderr).lowercased()
+        if useProxy && !proxy.isEmpty && firstResult.exitCode != 0
+            && (combinedFirst.contains("proxyconnect") || combinedFirst.contains("connection refused"))
+        {
+            appendLog("⚠️ Proxy \(proxy) unreachable (connection refused) -> auto-retrying in Direct mode...")
+            return await Self.executeIpatoolProcess(binary: binary, args: args, proxy: nil)
+        }
+
+        return firstResult
+    }
+
+    private static func executeIpatoolProcess(
+        binary: String,
+        args: [String],
+        proxy: String?
+    ) async -> (exitCode: Int32, stdout: String, stderr: String) {
+        await Task.detached(priority: .userInitiated) {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: binary)
             process.arguments = args
 
             var env = ProcessInfo.processInfo.environment
-            if useProxy && !proxy.isEmpty {
+            if let proxy = proxy, !proxy.isEmpty {
                 env["HTTP_PROXY"] = proxy
                 env["HTTPS_PROXY"] = proxy
                 env["http_proxy"] = proxy
@@ -1656,7 +1679,22 @@ final class RingoDropViewModel: ObservableObject {
                         "License is required for current [\(activeRegion.cuteLabel(lang))] account. Please switch to an account that owns this app."
                     )
                 }
-                if err.contains("password token is expired") || err.contains("authentication") {
+                let lowerErr = err.lowercased()
+                if lowerErr.contains("proxyconnect") || lowerErr.contains("connection refused") {
+                    return lang.t(
+                        "本地代理连接被拒绝 (\(err))。请确认代理软件已启动且端口正确，或关闭右上角代理开关改用直连。",
+                        "プロキシ接続が拒否されました (\(err))。プロキシアプリが起動しているか確認するか、右上のプロキシスイッチを OFF にしてください。",
+                        "Proxy connection refused (\(err)). Check your proxy port or toggle proxy OFF for direct connection."
+                    )
+                }
+                if lowerErr.contains("tls handshake timeout") || lowerErr.contains("i/o timeout") {
+                    return lang.t(
+                        "连接 Apple 认证服务器超时 (TLS handshake timeout)。建议开启右上角可用代理后重试。",
+                        "Apple 認証サーバーへの接続がタイムアウトしました。プロキシを有効にして再試行してください。",
+                        "Connection to Apple server timed out (TLS handshake timeout). Try enabling a working proxy."
+                    )
+                }
+                if lowerErr.contains("password token is expired") || lowerErr.contains("token is expired") {
                     return lang.t(
                         "Apple ID 会话已过期，请点击顶栏对应国家槽位重新登录。",
                         "Apple ID セッションの有効期限が切れました。上部バーから再ログインしてください。",
