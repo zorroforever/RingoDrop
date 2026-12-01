@@ -1,6 +1,6 @@
 //
 //  RingoDropApp.swift
-//  RingoDrop (りんご雫) v1.0.2 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
+//  RingoDrop (りんご雫) v1.0.3 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
 //
 //  https://github.com/zorroforever/RingoDrop
 //  License: MIT
@@ -12,7 +12,7 @@ import Foundation
 import Security
 import SwiftUI
 
-let kRingoDropVersion = "v1.0.2"
+let kRingoDropVersion = "v1.0.3"
 
 // MARK: - Multi-Language Support (System Default + Manual Switch: 中文 / 日本語 / English)
 
@@ -446,6 +446,9 @@ final class RingoDropViewModel: ObservableObject {
     @Published var login2FACode: String = ""
     @Published var savePasswordInKeychain: Bool = true
     @Published var isLoggingIn: Bool = false
+    @Published var loginFeedbackMessage: String = ""
+    @Published var loginFeedbackIsError: Bool = false
+    @Published var loginNeeds2FA: Bool = false
     @Published var showAccountSheet: Bool = false
     @Published var showSettingsSheet: Bool = false
     @Published var showDelistedExtractorSheet: Bool = false
@@ -580,7 +583,12 @@ final class RingoDropViewModel: ObservableObject {
         reloadAccountSlots()
     }
 
-    func prepareLoginSheet(for region: StoreRegion) {
+    func prepareLoginSheet(
+        for region: StoreRegion,
+        feedback: String = "",
+        isError: Bool = false,
+        needs2FA: Bool = false
+    ) {
         editingRegion = region
         let slot = accountSlots[region]
         loginEmail = slot?.email ?? ""
@@ -592,7 +600,52 @@ final class RingoDropViewModel: ObservableObject {
             loginPassword = ""
         }
         login2FACode = ""
+        loginFeedbackMessage = feedback
+        loginFeedbackIsError = isError
+        loginNeeds2FA = needs2FA
         showAccountSheet = true
+    }
+
+    enum LoginAttemptOutcome {
+        case success
+        case needs2FA
+        case failed(String)
+    }
+
+    private func classifyLoginResponse(_ res: (exitCode: Int32, stdout: String, stderr: String)) -> LoginAttemptOutcome {
+        let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = combined.lowercased()
+
+        // ipatool --non-interactive returns exitCode 0 with "2FA code is required" when no --auth-code was supplied!
+        if lower.contains("2fa code is required") || lower.contains("auth code is required") || lower.contains("two-factor") {
+            return .needs2FA
+        }
+
+        if res.exitCode == 0 {
+            for line in res.stdout.components(separatedBy: .newlines).reversed() {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty,
+                      let data = trimmed.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { continue }
+
+                if (json["success"] as? Bool) == true {
+                    return .success
+                }
+                if let email = json["email"] as? String, !email.isEmpty {
+                    return .success
+                }
+                if let err = json["error"] as? String, !err.isEmpty {
+                    return .failed(err)
+                }
+            }
+            // Fallback: exit 0 without explicit success=true or email
+            let msg = Self.extractErrorMessage(from: combined, lang: lang)
+            return .failed(msg.isEmpty ? lang.t("登录未完成，请检查网络代理或输入 6 位双重验证码重试。", "ログインが完了しませんでした。プロキシ設定または6桁の確認コードをご確認ください。", "Login did not complete. Please check proxy settings or enter a 6-digit 2FA code.") : msg)
+        }
+
+        let errMsg = Self.extractErrorMessage(from: combined, lang: lang)
+        return .failed(errMsg.isEmpty ? "Exit code \(res.exitCode)" : errMsg)
     }
 
     func switchOrOpenAccount(for region: StoreRegion) async {
@@ -627,13 +680,34 @@ final class RingoDropViewModel: ObservableObject {
             ])
             isLoggingIn = false
 
-            if res.exitCode == 0 {
+            switch classifyLoginResponse(res) {
+            case .success:
                 activeRegionTag = region
                 await refreshAccountInfo(assignToRegion: region)
                 appendLog("✅ Activated \(region.cuteLabel(lang)): \(slot.email)")
                 return
-            } else {
-                appendLog("ℹ️ 2FA required for \(region.cuteLabel(lang)), opening login sheet")
+            case .needs2FA:
+                appendLog("📲 2FA required for \(region.cuteLabel(lang)), prompting user")
+                prepareLoginSheet(
+                    for: region,
+                    feedback: lang.t(
+                        "📲 会话已过期，Apple 已向你的受信任设备推送 6 位验证码！请在 iPhone/Mac 弹窗点击「允许」查看验证码并填入下方，再点登录即可（也可在 iPhone 设置 -> Apple 账户 -> 登录与安全性 -> 双重认证 -> 获取验证码）。",
+                        "📲 セッションの有効期限が切れました。信頼できるデバイスに6桁の確認コードを送信済みです。下にコードを入力して再度ログインしてください。",
+                        "📲 Session expired. Apple has sent a 6-digit 2FA code to your trusted devices! Enter the code below and click Sign In."
+                    ),
+                    isError: false,
+                    needs2FA: true
+                )
+                return
+            case .failed(let msg):
+                appendLog("⚠️ Auto-switch failed for \(region.cuteLabel(lang)): \(msg)")
+                prepareLoginSheet(
+                    for: region,
+                    feedback: "❌ \(msg)",
+                    isError: true,
+                    needs2FA: false
+                )
+                return
             }
         }
 
@@ -1164,6 +1238,12 @@ final class RingoDropViewModel: ObservableObject {
         let cleanEmail = loginEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEmail.isEmpty, !loginPassword.isEmpty else { return }
         isLoggingIn = true
+        loginFeedbackIsError = false
+        loginFeedbackMessage = lang.t(
+            "⏳ 正在向 Apple 认证服务器提交凭据...",
+            "⏳ Apple 認証サーバーに接続中...",
+            "⏳ Contacting Apple authentication server..."
+        )
 
         let mainCookies = cookieFilePath(for: nil)
         let regCookies = cookieFilePath(for: editingRegion)
@@ -1188,14 +1268,32 @@ final class RingoDropViewModel: ObservableObject {
         let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
         appendLog("🔐 [\(editingRegion.cuteLabel(lang))] Login response: \(combined)")
 
-        if res.exitCode == 0 {
+        switch classifyLoginResponse(res) {
+        case .success:
             saveSlot(region: editingRegion, email: cleanEmail, name: "", password: loginPassword)
             activeRegionTag = editingRegion
             await refreshAccountInfo(assignToRegion: editingRegion)
             saveSlot(region: editingRegion, email: cleanEmail, name: activeAccount.name, password: loginPassword)
             login2FACode = ""
+            loginNeeds2FA = false
+            loginFeedbackMessage = ""
+            loginFeedbackIsError = false
             showAccountSheet = false
+
+        case .needs2FA:
+            loginNeeds2FA = true
+            loginFeedbackIsError = false
+            loginFeedbackMessage = lang.t(
+                "📲 需要双重认证：Apple 已向你的受信任设备推送 6 位验证码！请在 iPhone / Mac 弹窗点「允许」查看验证码填入上方，再点一次「提交验证码并登录」（若未收到弹窗，可在 iPhone 设置 -> Apple 账户 -> 登录与安全性 -> 双重认证 -> 获取验证码）。",
+                "📲 2ファクタ認証が必要です：信頼できるデバイスに6桁の確認コードが送信されました。上の入力欄にコードを入力して再度ログインしてください（届かない場合は iPhone 設定 -> Apple Account -> サインインとセキュリティ -> 確認コードを入手）。",
+                "📲 2FA Code Required: Apple has pushed a 6-digit verification code to your trusted devices! Enter it above and click Sign In again (or get one from iPhone Settings -> Apple Account -> Sign-In & Security -> Get Verification Code)."
+            )
+
+        case .failed(let errMsg):
+            loginFeedbackIsError = true
+            loginFeedbackMessage = "❌ \(errMsg)"
         }
+
         isLoggingIn = false
     }
 
@@ -3060,16 +3158,44 @@ struct ThreeCountryAccountSheet: View {
                     text: $vm.loginPassword
                 )
                 .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    Task { await vm.performLogin() }
+                }
 
-                TextField(
-                    lang.t(
-                        "6 位双重验证码 (推荐在 iPhone 设置 -> Apple 账户 -> 登录与安全性 -> 双重认证 -> 获取验证码)",
-                        "6桁の確認コード (iPhone 設定 -> Apple Account -> サインインとセキュリティ -> 2ファクタ認証 -> 確認コードを入手)",
-                        "6-Digit 2FA Code (iPhone Settings -> Apple Account -> Sign-In & Security -> Two-Factor Auth -> Get Verification Code)"
-                    ),
-                    text: $vm.login2FACode
-                )
-                .textFieldStyle(.roundedBorder)
+                VStack(alignment: .leading, spacing: 5) {
+                    if vm.loginNeeds2FA {
+                        Text(
+                            lang.t(
+                                "🔑 请输入刚刚收到的 6 位双重验证码：",
+                                "🔑 届いた6桁の確認コードを入力してください：",
+                                "🔑 Enter the 6-digit 2FA verification code:"
+                            )
+                        )
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.orange)
+                    }
+
+                    TextField(
+                        lang.t(
+                            "6 位双重验证码 (可留空直接点登录触发手机弹窗推送，或从 iPhone 设置提前获取填入)",
+                            "6桁の確認コード (空欄のままログインを押すと端末にコードがプッシュ送信されます)",
+                            "6-Digit 2FA Code (Leave blank & click Sign In to push code to your device, or enter code directly)"
+                        ),
+                        text: $vm.login2FACode
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(vm.loginNeeds2FA ? Color.orange : Color.clear, lineWidth: 1.5)
+                    )
+                    .onSubmit {
+                        Task { await vm.performLogin() }
+                    }
+                }
+
+                if !vm.loginFeedbackMessage.isEmpty {
+                    loginFeedbackBanner
+                }
 
                 Toggle(
                     lang.t(
@@ -3102,18 +3228,43 @@ struct ThreeCountryAccountSheet: View {
                         Text(
                             vm.isLoggingIn
                                 ? lang.t("正在认证...", "認証中...", "Authenticating...")
-                                : lang.t("登录并激活 \(vm.editingRegion.cuteLabel(lang))", "\(vm.editingRegion.cuteLabel(lang)) でログイン", "Sign In to \(vm.editingRegion.cuteLabel(lang))")
+                                : (
+                                    !vm.login2FACode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        ? lang.t("✅ 提交验证码并登录 \(vm.editingRegion.cuteLabel(lang))", "✅ コードでログイン (\(vm.editingRegion.cuteLabel(lang)))", "✅ Submit 2FA & Sign In")
+                                        : lang.t("📲 登录 / 触发推送验证码 (\(vm.editingRegion.cuteLabel(lang)))", "📲 ログイン / 2FAコード送信 (\(vm.editingRegion.cuteLabel(lang)))", "📲 Sign In / Send 2FA Code")
+                                )
                         )
                         .font(.system(size: 13.5, weight: .bold))
                     }
                 }
-                .buttonStyle(LiquidGlassButtonStyle(prominent: true, tint: sakuraPink))
+                .buttonStyle(LiquidGlassButtonStyle(prominent: true, tint: vm.loginNeeds2FA ? .orange : sakuraPink))
                 .disabled(vm.isLoggingIn || vm.loginEmail.isEmpty || vm.loginPassword.isEmpty)
             }
         }
         .padding(22)
         .frame(width: 630)
         .preferredColorScheme(.dark)
+    }
+
+    private var loginFeedbackBanner: some View {
+        let fg: Color = vm.loginFeedbackIsError
+            ? Color(red: 1.0, green: 0.48, blue: 0.55)
+            : (vm.loginNeeds2FA ? Color(red: 1.0, green: 0.82, blue: 0.42) : .cyan)
+        let bg: Color = vm.loginFeedbackIsError
+            ? Color.red.opacity(0.16)
+            : (vm.loginNeeds2FA ? Color.orange.opacity(0.18) : Color.cyan.opacity(0.12))
+        let border: Color = vm.loginFeedbackIsError
+            ? Color.red.opacity(0.45)
+            : (vm.loginNeeds2FA ? Color.orange.opacity(0.65) : Color.cyan.opacity(0.35))
+
+        return Text(vm.loginFeedbackMessage)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundColor(fg)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(bg))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(border, lineWidth: 0.9))
     }
 }
 

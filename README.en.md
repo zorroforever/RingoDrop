@@ -26,10 +26,7 @@
 - Recover **delisted or region-removed apps** under a single storefront account using **pure numeric App ID direct extraction (`-i <AppID>`)**, bypassing storefront catalog restrictions while keeping Apple's official FairPlay `sinf` signature intact.
 
 > [!IMPORTANT]
-> **⚠️ Disclaimer**  
-> 1. This project is strictly intended **solely for recovering lost backups of apps that you have legitimately purchased/acquired yourself, and for personal non-commercial technical research**. Any other use—including commercial distribution, piracy, or violation of local laws or Apple Media Services Terms—is strictly prohibited.  
-> 2. This tool does **not** crack, bypass, or strip Apple FairPlay DRM. Every `.ipa` downloaded retains Apple's official `sinf` signature bound to your own Apple ID and will only run on devices authorized by that Apple ID.  
-> 3. Users assume full legal responsibility and account risk for their use of this tool.
+> **⚠️ Disclaimer**: This program is strictly for **personal study, technical research, and recovering lost backups of apps you legitimately purchased**. Do not use it for any commercial or illegal purposes. Users must comply with all local laws and regulations; the author assumes no responsibility for any actions taken by users.
 
 ---
 
@@ -127,8 +124,10 @@ open Package.swift
 
 ## ⚠️ Disclaimer
 
-- This software and source code are provided **exclusively for recovering lost backups of apps you legitimately purchased/owned and for personal non-commercial technical research**. Any other use is strictly prohibited.
-- RingoDrop never modifies app binaries or bypasses Apple FairPlay DRM. Please support app developers by purchasing software legitimately.
+1. **Intended Use**: This program is strictly for personal study, technical research, and recovering lost backups of apps legitimately purchased or acquired by the user. Any commercial or illegal use is strictly prohibited.
+2. **Legal Compliance**: Users must comply with all applicable local laws and regulations as well as the Apple Media Services Terms and Conditions.
+3. **No DRM Bypass & Non-Affiliation**: This tool does not crack, bypass, or remove Apple FairPlay DRM; all downloaded `.ipa` packages retain Apple's official signature bound to the user's own Apple ID. This project is an independent open-source tool and is not affiliated with, endorsed by, or associated with Apple Inc.
+4. **Limitation of Liability**: By downloading, building, or using this software, you agree to this disclaimer. The author is not responsible for any user actions, account risks, or legal consequences arising from the use of this tool.
 
 ---
 
