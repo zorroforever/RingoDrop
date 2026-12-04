@@ -31,7 +31,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="v1.0.5"
+            VERSION="v1.0.6"
           fi
           echo "RELEASE_TAG=${VERSION}" >> "$GITHUB_ENV"
           mkdir -p dist dmg_root
@@ -58,10 +58,9 @@ jobs:
             ---
 
             ### 🆕 ${{ env.RELEASE_TAG }} 更新日志 | What's New
-            - **📁 一键修改默认 IPA 保存路径**：主界面底栏新增「修改路径 / 変更 / Change」按钮（点击路径文字也可直接切换），支持新建目录或外置硬盘/NAS 路径；设置页新增 `Desktop` / `Downloads` / `Downloads/IPA` 快捷预设与 `~` 路径自动展开。
-            - **🌐 代理不可用自动回退直连**：本地代理端口未开启时自动无缝切换直连重试，并精准显示真实错误原因，不再误报会话过期。
-            - **🔐 双重认证 (2FA) 登录体验修复**：准确识别 `ipatool` 返回的 `2FA code is required` 状态，留空验证码直接点登录即可触发受信任设备推送 6 位验证码，并在弹窗内实时高亮提示。
-            - **📖 中 / 日 / 英 三语文档与精炼版免责声明**：同步更新三语 README 与非官方关联声明。
+            - **🏷️ 历史版本选择显示真实版本号与发布日期**：点击「选版本」后自动并发解析每个版本的真实 `displayVersion`（如 `v1.5.1 · 2026-11-29`）并实时刷新胶囊标签、按钮文字及下载文件名，告别纯数字 `externalVersionID` 盲选。
+            - **📁 一键修改默认 IPA 保存路径**：主界面底栏支持一键切换默认保存目录，设置页内置常用目录快捷预设。
+            - **🌐 代理不可用自动回退直连 & 双重认证 (2FA) 体验优化**。
 
             ---
 

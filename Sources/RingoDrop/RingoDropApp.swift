@@ -1,6 +1,6 @@
 //
 //  RingoDropApp.swift
-//  RingoDrop (りんご雫) v1.0.5 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
+//  RingoDrop (りんご雫) v1.0.6 — Native macOS SwiftUI Liquid Glass App Store IPA Downloader
 //
 //  https://github.com/zorroforever/RingoDrop
 //  License: MIT
@@ -12,7 +12,7 @@ import Foundation
 import Security
 import SwiftUI
 
-let kRingoDropVersion = "v1.0.5"
+let kRingoDropVersion = "v1.0.6"
 
 // MARK: - Multi-Language Support (System Default + Manual Switch: 中文 / 日本語 / English)
 
@@ -267,6 +267,12 @@ struct DownloadTaskState {
     var isError: Bool = false
 }
 
+struct VersionMetadataInfo: Hashable {
+    let externalVersionID: String
+    let displayVersion: String
+    let releaseDate: String
+}
+
 // MARK: - Keychain Helper (Owned by RingoDrop.app — Zero Modal Prompts)
 
 enum RingoKeychain {
@@ -462,7 +468,9 @@ final class RingoDropViewModel: ObservableObject {
     // Per-app task & version states
     @Published var downloadStates: [Int64: DownloadTaskState] = [:]
     @Published var appVersions: [Int64: [String]] = [:]
+    @Published var versionMetadataMap: [Int64: [String: VersionMetadataInfo]] = [:]
     @Published var loadingVersionsFor: Set<Int64> = []
+    @Published var loadingVersionMetaFor: Set<Int64> = []
     @Published var selectedVersionForApp: [Int64: String] = [:]
 
     // Global Hover Floating Card State (Rendered at root ZStack so it is NEVER occluded by LazyVStack rows)
@@ -1333,7 +1341,7 @@ final class RingoDropViewModel: ObservableObject {
         await refreshAccountInfo()
     }
 
-    // MARK: - List Historical Versions
+    // MARK: - List Historical Versions & Resolve Human-Readable Display Versions
 
     func fetchVersions(for app: StoreAppItem) async {
         loadingVersionsFor.insert(app.trackId)
@@ -1352,11 +1360,87 @@ final class RingoDropViewModel: ObservableObject {
         {
             let reversed = Array(versions.reversed())
             appVersions[app.trackId] = reversed
-            appendLog("📜 [\(app.trackName)] Loaded \(reversed.count) version IDs")
+            appendLog("📜 [\(app.trackName)] Loaded \(reversed.count) version IDs, resolving version numbers...")
+            await fetchVersionMetadataBatch(for: app, versionIDs: Array(reversed.prefix(20)))
         } else {
             let msg = Self.extractErrorMessage(from: res.stdout + "\n" + res.stderr, lang: lang)
             appendLog("⚠️ [\(app.trackName)] list-versions failed: \(msg)")
         }
+    }
+
+    func fetchVersionMetadataBatch(for app: StoreAppItem, versionIDs: [String]) async {
+        let tid = app.trackId
+        let existing = versionMetadataMap[tid] ?? [:]
+        let pending = versionIDs.filter { existing[$0] == nil }
+        guard !pending.isEmpty else { return }
+
+        loadingVersionMetaFor.insert(tid)
+        defer { loadingVersionMetaFor.remove(tid) }
+
+        let maxConcurrent = 5
+        await withTaskGroup(of: VersionMetadataInfo?.self) { group in
+            var index = 0
+            while index < min(maxConcurrent, pending.count) {
+                let vid = pending[index]
+                index += 1
+                group.addTask {
+                    await self.fetchSingleVersionMetadata(appID: tid, versionID: vid)
+                }
+            }
+
+            while let info = await group.next() {
+                if let info = info {
+                    var currentMap = self.versionMetadataMap[tid] ?? [:]
+                    currentMap[info.externalVersionID] = info
+                    self.versionMetadataMap[tid] = currentMap
+                }
+                if index < pending.count {
+                    let nextVID = pending[index]
+                    index += 1
+                    group.addTask {
+                        await self.fetchSingleVersionMetadata(appID: tid, versionID: nextVID)
+                    }
+                }
+            }
+        }
+    }
+
+    func ensureVersionMetadata(for appID: Int64, versionID: String) async {
+        guard !versionID.isEmpty, versionMetadataMap[appID]?[versionID] == nil else { return }
+        if let info = await fetchSingleVersionMetadata(appID: appID, versionID: versionID) {
+            var currentMap = versionMetadataMap[appID] ?? [:]
+            currentMap[versionID] = info
+            versionMetadataMap[appID] = currentMap
+        }
+    }
+
+    private func fetchSingleVersionMetadata(appID: Int64, versionID: String) async -> VersionMetadataInfo? {
+        let res = await runIpatool(args: [
+            "get-version-metadata",
+            "-i", String(appID),
+            "--external-version-id", versionID,
+            "--format", "json",
+            "--non-interactive"
+        ])
+        guard res.exitCode == 0 else { return nil }
+        for line in res.stdout.components(separatedBy: .newlines).reversed() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let displayVer = json["displayVersion"] as? String,
+                  !displayVer.isEmpty
+            else { continue }
+
+            let rawDate = (json["releaseDate"] as? String) ?? ""
+            let shortDate = rawDate.count >= 10 ? String(rawDate.prefix(10)) : rawDate
+            return VersionMetadataInfo(
+                externalVersionID: versionID,
+                displayVersion: displayVer,
+                releaseDate: shortDate
+            )
+        }
+        return nil
     }
 
     // MARK: - Single-Country Delisted & Normal IPA Downloader
@@ -1374,7 +1458,15 @@ final class RingoDropViewModel: ObservableObject {
         let sanitizedName = app.trackName
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-        let versionSuffix = explicitVersionID.map { "_v\($0)" } ?? "_\(app.displayVersion)"
+        let versionSuffix: String = {
+            guard let vid = explicitVersionID, !vid.isEmpty else {
+                return "_\(app.displayVersion)"
+            }
+            if let meta = versionMetadataMap[tid]?[vid], !meta.displayVersion.isEmpty {
+                return "_v\(meta.displayVersion)_\(vid)"
+            }
+            return "_v\(vid)"
+        }()
         let targetFile = (saveDir as NSString).appendingPathComponent("\(sanitizedName)_\(tid)\(versionSuffix).ipa")
 
         downloadStates[tid] = DownloadTaskState(
@@ -2861,7 +2953,15 @@ struct AppLiquidGlassRow: View {
                             } else {
                                 Image(systemName: "clock.arrow.circlepath")
                             }
-                            Text(selectedVersion.isEmpty ? lang.t("选版本", "版選択", "Versions") : "vID:\(selectedVersion.suffix(5))")
+                            Text({
+                                if selectedVersion.isEmpty {
+                                    return lang.t("选版本", "版選択", "Versions")
+                                }
+                                if let meta = vm.versionMetadataMap[app.trackId]?[selectedVersion] {
+                                    return "v\(meta.displayVersion)"
+                                }
+                                return "vID:\(selectedVersion.suffix(5))"
+                            }())
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .lineLimit(1)
@@ -2912,16 +3012,28 @@ struct AppLiquidGlassRow: View {
 
             if showVersionsPopover {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text(
                             lang.t(
-                                "📜 Apple 服务器历史与最新灰度版本 ID (点击任意版本后点「一键下载 IPA」即可指定版本下载):",
-                                "📜 Apple サーバー上の履歴・最新バージョン ID (選択後に「IPA を取得」をクリック):",
-                                "📜 Historical & Phased-Release Version IDs (Select a version ID, then click Download IPA):"
+                                "📜 Apple 服务器历史与最新灰度版本 (点击任意版本后点「一键下载 IPA」):",
+                                "📜 Apple サーバー上の履歴・最新バージョン (選択後に「IPA を取得」):",
+                                "📜 Historical & Phased-Release Versions (Select a version, then click Download):"
                             )
                         )
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(.white.opacity(0.82))
+
+                        if vm.loadingVersionMetaFor.contains(app.trackId) {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.65)
+                                Text(lang.t("正在解析版本号...", "バージョン番号を取得中...", "Resolving versions..."))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.cyan.opacity(0.9))
+                            }
+                        }
+
                         Spacer()
                         Button(lang.t("刷新列表", "更新", "Refresh")) {
                             Task { await vm.fetchVersions(for: app) }
@@ -2942,10 +3054,23 @@ struct AppLiquidGlassRow: View {
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                versionChip(label: lang.t("最新版 (默认)", "最新版 (既定)", "Latest (Default)"), versionID: "")
+                                versionChip(
+                                    label: lang.t("最新版 (默认)", "最新版 (既定)", "Latest (Default)"),
+                                    subtitle: nil,
+                                    versionID: ""
+                                )
                                 ForEach(Array(versions.prefix(35).enumerated()), id: \.element) { idx, verID in
+                                    let meta = vm.versionMetadataMap[app.trackId]?[verID]
+                                    let primaryLabel: String = {
+                                        if let meta = meta {
+                                            return idx == 0 ? "\(lang.t("最新", "最新", "Latest")) v\(meta.displayVersion)" : "v\(meta.displayVersion)"
+                                        }
+                                        return idx == 0 ? "\(lang.t("最新", "最新", "Latest")) #\(verID)" : "#\(verID)"
+                                    }()
+                                    let subLabel: String? = meta.map { $0.releaseDate.isEmpty ? "#\(verID)" : $0.releaseDate }
                                     versionChip(
-                                        label: idx == 0 ? "\(lang.t("最新", "最新", "Latest")) #\(verID)" : "#\(verID)",
+                                        label: primaryLabel,
+                                        subtitle: subLabel,
                                         versionID: verID
                                     )
                                 }
@@ -3096,26 +3221,37 @@ struct AppLiquidGlassRow: View {
         .foregroundColor(.white)
     }
 
-    private func versionChip(label: String, versionID: String) -> some View {
+    private func versionChip(label: String, subtitle: String?, versionID: String) -> some View {
         let isSelected = selectedVersion == versionID
         return Button {
             vm.selectedVersionForApp[app.trackId] = versionID
+            if !versionID.isEmpty {
+                Task { await vm.ensureVersionMetadata(for: app.trackId, versionID: versionID) }
+            }
         } label: {
-            Text(label)
-                .font(.system(size: 11, weight: isSelected ? .bold : .regular, design: .monospaced))
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? sakuraPink.opacity(0.42) : Color.white.opacity(0.08))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(isSelected ? Color.white.opacity(0.75) : Color.white.opacity(0.18), lineWidth: 0.8)
-                )
-                .foregroundColor(.white)
+            HStack(spacing: 5) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: isSelected ? .bold : .semibold, design: .rounded))
+                if let sub = subtitle, !sub.isEmpty {
+                    Text(sub)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.68))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isSelected ? sakuraPink.opacity(0.42) : Color.white.opacity(0.08))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(isSelected ? Color.white.opacity(0.75) : Color.white.opacity(0.18), lineWidth: 0.8)
+            )
+            .foregroundColor(.white)
         }
         .buttonStyle(.plain)
+        .help(versionID.isEmpty ? label : "Version ID: #\(versionID)" + (subtitle.map { " · \($0)" } ?? ""))
     }
 }
 
